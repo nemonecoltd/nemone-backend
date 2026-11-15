@@ -9,12 +9,16 @@
 - LII는 매일 갱신되는 '오늘의 분석' 2건을 보여 준다(5년 재무 기반 분석 요약, 매수·매도 표현 없음).
 """
 import ast
+import glob
+import gzip
 import json
 import logging
+import os
 import re
 import threading
 import urllib.parse
 import urllib.request
+import collections
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
 from typing import Any, Optional
@@ -338,6 +342,149 @@ def collect_blog(limit: int = 5) -> dict:
     return {"service": "blog", "updated_at": datetime.now(KST).isoformat(), "items": [x for x in items if x["title"]]}
 
 
+# ─── 이번달 가드닝 TOP 5 — Plants 가이드 최근 30일 조회 순위 ───
+# Plants에는 조회수 집계가 없어 nginx 접속 로그(매일 회전, 30일 보관)에서 센다. 로그 읽기는 backend(ubuntu)가 adm 그룹이라 가능하다.
+# 무거운 작업(로그 수십 MB)이라 30분 주기 수집(COLLECTORS)에 넣지 않고 하루 한 번 따로 돈다.
+NGINX_LOG_GLOB = "/var/log/nginx/access.log*"
+PLANTS_HOST = "plants.nemoneai.com"
+_LOG_RE = re.compile(r'^(\S+) - - \[([^\]]+)\] "(\S+) (\S+) [^"]*" (\d+) \d+ "[^"]*" "([^"]*)" "([^"]*)"')
+_BOT_UA_RE = re.compile(r"bot|crawl|spider|slurp|yeti|facebookexternalhit|kakaotalk|curl|python|go-http|headless|monitor|uptime|preview|scrap|lighthouse|wget", re.I)
+_GUIDE_PATH_RE = re.compile(r"^/guide/([a-z0-9][a-z0-9\-_]*)/?(?:\?.*)?$")
+CRAWLER_SLUGS_PER_DAY = 30   # 하루에 가이드 30개 넘게 읽은 IP는 사람이 아니라고 본다
+
+
+def scan_guide_views(lines, valid_slugs: set, since: datetime) -> "collections.Counter":
+    """nginx 접속 로그 줄에서 Plants 가이드 상세의 사람 조회를 센다(순수 함수).
+    - GET 200만, 봇·미리보기·프리페치(_rsc) 제외, 같은 IP의 같은 가이드는 하루 1회로 센다
+    - 하루에 가이드를 CRAWLER_SLUGS_PER_DAY개 넘게 읽은 IP는 통째로 제외(수집 프로그램)"""
+    seen: set = set()
+    per_ip_day: dict = collections.defaultdict(set)
+    for line in lines:
+        if PLANTS_HOST not in line:
+            continue
+        m = _LOG_RE.match(line)
+        if not m:
+            continue
+        ip, ts, method, path, status, ua, host = m.groups()
+        if host != PLANTS_HOST or method != "GET" or status != "200" or "_rsc=" in path or _BOT_UA_RE.search(ua):
+            continue
+        g = _GUIDE_PATH_RE.match(path)
+        if not g or g.group(1) not in valid_slugs:
+            continue
+        try:
+            t = datetime.strptime(ts.split()[0], "%d/%b/%Y:%H:%M:%S")   # 서버 로그는 UTC
+        except ValueError:
+            continue
+        if t < since:
+            continue
+        day = t.strftime("%Y%m%d")
+        seen.add((ip, day, g.group(1)))
+        per_ip_day[(ip, day)].add(g.group(1))
+    counts: collections.Counter = collections.Counter()
+    for ip, day, slug in seen:
+        if len(per_ip_day[(ip, day)]) <= CRAWLER_SLUGS_PER_DAY:
+            counts[slug] += 1
+    return counts
+
+
+def _log_lines(since: datetime):
+    files = sorted(glob.glob(NGINX_LOG_GLOB))
+    cutoff = since.timestamp() - 86400
+    for f in files:
+        try:
+            if os.path.getmtime(f) < cutoff:      # 회전된 파일은 마지막 기록 시각이 mtime이다
+                continue
+            op = gzip.open if f.endswith(".gz") else open
+            with op(f, "rt", errors="ignore") as fh:
+                for line in fh:
+                    yield line
+        except OSError as e:
+            logger.warning("[portal] 접속 로그 읽기 실패 %s: %s", f, str(e)[:80])
+
+
+def collect_plants_top(limit: int = 5, days: int = 30) -> dict:
+    data = _get_json(f"{PLANTS_BASE}/api/guides?limit=1000")
+    rows = data.get("items", data) if isinstance(data, dict) else data
+    guides = {g["slug"]: g for g in (rows or []) if g.get("slug") and g.get("title")}
+    if not guides:
+        return {"service": "plants_top", "items": []}
+    since = datetime.utcnow() - timedelta(days=days)
+    counts = scan_guide_views(_log_lines(since), set(guides), since)
+    ranked = sorted(counts.items(), key=lambda kv: guides[kv[0]].get("published_at") or "", reverse=True)   # 동률은 최신 글 먼저
+    ranked.sort(key=lambda kv: -kv[1])                                                                        # (안정 정렬)
+    items = []
+    for slug, n in ranked:
+        g = guides[slug]
+        items.append({
+            "id": slug,
+            "title": g["title"],
+            "summary": _clean(g.get("summary"), 80),
+            "image": _image_ok(g.get("thumbnail_url"), PLANTS_BASE),
+            "url": f"{PLANTS_BASE}/guide/{slug}",
+            "category": "LIFE",
+            "badge": None,
+            "tags": _guide_tags(g.get("tags")),
+            "published_at": g.get("published_at"),
+        })
+        if len(items) >= limit:
+            break
+    return {"service": "plants_top", "updated_at": datetime.now(KST).isoformat(), "window_days": days, "items": items}
+
+
+# ─── 네모네스토어(네이버 스마트스토어) 최신 상품 — 네이버 커머스API ───
+# 스토어 페이지는 자동 접속을 막아(429) 공식 API만 쓴다. 키는 서버 .env(NAVER_COMMERCE_CLIENT_ID/SECRET), 호출 서버 IP는 커머스API센터에 등록돼 있어야 한다.
+# 인기순 API는 없어 최신 등록순으로 보여 준다. 판매중·진열중 상품만. 하루 한 번(30분 주기 COLLECTORS에 넣지 않음).
+STORE_URL = "https://smartstore.naver.com/nemone24"
+COMMERCE_API = "https://api.commerce.naver.com/external/v1"
+STORE_IMAGE_HOSTS = ("shop-phinf.pstatic.net",)
+
+
+def _commerce_token(cid: str, secret: str) -> str:
+    import base64
+    import time
+    import bcrypt
+    import httpx
+    ts = str(int(time.time() * 1000) - 3000)
+    sign = base64.standard_b64encode(bcrypt.hashpw(f"{cid}_{ts}".encode(), secret.encode())).decode()
+    r = httpx.post(f"{COMMERCE_API}/oauth2/token", timeout=20,
+                   data={"client_id": cid, "timestamp": ts, "client_secret_sign": sign, "grant_type": "client_credentials", "type": "SELF"})
+    r.raise_for_status()
+    return r.json()["access_token"]
+
+
+def collect_store(limit: int = 4) -> dict:
+    import httpx
+    cid, secret = os.getenv("NAVER_COMMERCE_CLIENT_ID", ""), os.getenv("NAVER_COMMERCE_CLIENT_SECRET", "")
+    if not cid or not secret:
+        raise RuntimeError("NAVER_COMMERCE 키 없음")
+    tok = _commerce_token(cid, secret)
+    r = httpx.post(f"{COMMERCE_API}/products/search", timeout=30, headers={"Authorization": f"Bearer {tok}"},
+                   json={"page": 1, "size": 100, "productStatusTypes": ["SALE"]})
+    r.raise_for_status()
+    rows = []
+    for c in r.json().get("contents", []):
+        for cp in c.get("channelProducts") or []:
+            if cp.get("statusType") != "SALE" or cp.get("channelProductDisplayStatusType") != "ON":
+                continue
+            img = (cp.get("representativeImage") or {}).get("url") or ""
+            img = img.replace("http://", "https://", 1)
+            if urllib.parse.urlparse(img).netloc.lower() not in STORE_IMAGE_HOSTS:
+                continue
+            sale, disc = cp.get("salePrice"), cp.get("discountedPrice")
+            if not isinstance(sale, int) or not cp.get("name") or not cp.get("channelProductNo"):
+                continue
+            price = disc if isinstance(disc, int) and 0 < disc < sale else sale
+            rows.append({
+                "id": str(cp["channelProductNo"]), "title": _clean(cp["name"], 60), "summary": "",
+                "image": img + "?type=f300_300",   # 네이버 이미지 서버가 300px 정사각으로 줄여 준다(원본 240KB → 약 17KB)
+                "url": f"{STORE_URL}/products/{cp['channelProductNo']}", "category": "STORE", "badge": None, "tags": [],
+                "published_at": cp.get("regDate"), "price": price, "list_price": sale if price < sale else None,
+                "discount_pct": round((1 - price / sale) * 100) if price < sale else 0,
+            })
+    rows.sort(key=lambda x: x.get("published_at") or "", reverse=True)
+    return {"service": "store", "updated_at": datetime.now(KST).isoformat(), "items": rows[:limit]}
+
+
 COLLECTORS = {"pace": collect_pace, "plants": collect_plants, "plants_magazine": collect_plants_magazine, "lii": collect_lii,
               "youtube": collect_youtube, "podcast": collect_podcast, "blog": collect_blog}
 # ───────────────────────── 스냅샷 저장 ─────────────────────────
@@ -396,12 +543,38 @@ def refresh_all(engine=None) -> dict:
     return result
 
 
+def refresh_plants_top(engine=None) -> bool:
+    """이번달 가드닝 TOP 5 — 하루 한 번. 실패하거나 집계가 비면 기존 스냅샷을 유지한다."""
+    engine = engine or _engine
+    try:
+        return save_snapshot(engine, "plants_top", collect_plants_top())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[portal] plants_top 수집 실패(기존 스냅샷 유지): %s", str(e)[:120])
+        return False
+
+
+def refresh_store(engine=None) -> bool:
+    """네모네스토어 최신 상품 — 하루 한 번. 실패하거나 비면 기존 스냅샷을 유지한다."""
+    engine = engine or _engine
+    try:
+        return save_snapshot(engine, "store", collect_store())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[portal] store 수집 실패(기존 스냅샷 유지): %s", str(e)[:120])
+        return False
+
+
 def start(scheduler, engine) -> None:
     """서버 기동 시: 테이블 준비 + 즉시 1회 수집(백그라운드) + 30분 주기. 기존 스케줄러에 얹는다."""
     init_tables(engine)
     scheduler.add_job(refresh_all, "cron", minute="7,37", id="portal_refresh", kwargs={"engine": engine},
                       max_instances=1, coalesce=True)
     threading.Timer(3.0, refresh_all, kwargs={"engine": engine}).start()
+    scheduler.add_job(refresh_plants_top, "cron", hour=4, minute=20, id="portal_plants_top", kwargs={"engine": engine},
+                      max_instances=1, coalesce=True)
+    threading.Timer(20.0, refresh_plants_top, kwargs={"engine": engine}).start()
+    scheduler.add_job(refresh_store, "cron", hour=5, minute=10, id="portal_store", kwargs={"engine": engine},
+                      max_instances=1, coalesce=True)
+    threading.Timer(30.0, refresh_store, kwargs={"engine": engine}).start()
 
 
 def load_snapshots(engine) -> dict:
@@ -501,7 +674,7 @@ def news_items(engine, limit: int = 4) -> list:
 
 
 # ───────────────────────── 통합 응답 ─────────────────────────
-SERVICE_LABEL = {"pace": "네모네 PACE", "aim": "네모네 AIM", "plants": "네모네 Plants", "lii": "네모네 LII"}
+SERVICE_LABEL = {"pace": "네모네 PACE", "aim": "네모네 AIM", "plants": "네모네 Plants", "lii": "네모네 LII", "store": "네모네스토어"}
 
 
 def _slot(item: dict, service: str, slot: str) -> dict:
@@ -527,8 +700,8 @@ def build_today(engine) -> dict:
     pace_feed = snaps.get("pace") or {}
     pace = pace_feed.get("items", [])
     pace_rank = pace_feed.get("ranking", [])
-    plants = (snaps.get("plants") or {}).get("items", [])
-    plants_mag = (snaps.get("plants_magazine") or {}).get("items", [])
+    plants_mag = (snaps.get("plants_magazine") or {}).get("items", [])     # 주 1회 발행 매거진 → 오늘의 관찰 > 식물
+    plants_top = (snaps.get("plants_top") or {}).get("items", [])           # 최근 30일 조회 TOP → 오늘의 발견 3번째 패널
     lii = (snaps.get("lii") or {}).get("items", [])
     try:
         aim = aim_items(engine)
@@ -542,11 +715,12 @@ def build_today(engine) -> dict:
         aim_rank = []
     taste = [a for a in aim if a["category"] == "TASTE"]
 
-    # 오늘의 발견: ① PACE 인기 TOP5 ② 맛매치(AIM) 주간 인기 TOP5 ③ PLANTS 매거진 최신 5 — 비는 패널은 숨긴다
+    # 오늘의 발견: ① PACE 인기 TOP5 ② 맛매치(AIM) 주간 인기 TOP5 ③ PLANTS 이번달 가드닝 TOP5(최근 30일 조회) — 비는 패널은 숨긴다
+    # (2026-10-29: 발견의 플랜트 매거진 ↔ 관찰의 식물을 맞바꿨다. 매거진은 주 1회 발행이라 관찰 > 식물에, 발견에는 조회 순위)
     discover = [p for p in (
         _panel("pace", "PLACE", "지금 뜨는 곳 TOP 5", "최근 48시간 조회·좋아요 기준", "https://now.nemoneai.com/ranking/place", "pace", pace_rank, True),
         _panel("aim", "AIM", "이번 주 인기 글 TOP 5", "네모네 AIM 주간 랭킹", "/aim", "aim", aim_rank, True),
-        _panel("plants", "LIFE", "플랜트 매거진", "Plants 매거진 최신 글", "https://plants.nemoneai.com/guide/magazine", "plants", plants_mag, False),
+        _panel("plants", "LIFE", "이번달 가드닝 TOP 5", "최근 30일 많이 읽힌 Plants 가이드", "https://plants.nemoneai.com/guide", "plants", plants_top, True),
     ) if p]
 
     used = {(p["items"][i]["service"], p["items"][i]["id"]) for p in discover for i in range(len(p["items"]))}
@@ -564,7 +738,7 @@ def build_today(engine) -> dict:
     observe_pool = {
         "place": mk(pace, "pace", "obs_place", 5),
         "taste": mk(taste, "aim", "obs_taste", 5),
-        "plant": mk(plants, "plants", "obs_plant", 5),
+        "plant": mk(plants_mag, "plants", "obs_plant", 5),
         "mind": [],
         "future": mk(lii[2:], "lii", "obs_future", 5),   # 오늘의 분석(앞 2건)과 겹치지 않게 그 다음 순위부터
     }
@@ -578,7 +752,7 @@ def build_today(engine) -> dict:
     observe = {"all": [dict(m, slot=f"obs_all{i + 1}") for i, m in enumerate(mixed)], **observe_pool}
 
     status = {k: ("ok" if (snaps.get(k) or {}).get("_ok") and (snaps.get(k) or {}).get("items") else "stale" if snaps.get(k) else "empty")
-              for k in ("pace", "plants", "plants_magazine", "lii", "youtube", "podcast", "blog")}
+              for k in ("pace", "plants", "plants_magazine", "plants_top", "lii", "youtube", "podcast", "blog", "store")}
     status["aim"] = "ok" if aim else "empty"
     channels = [p for p in (
         _panel("youtube", "YOUTUBE", "유튜브", "맛의문명사 | 네모네AIM 채널", YOUTUBE_CHANNEL_URL, "youtube", (snaps.get("youtube") or {}).get("items", []), False),
@@ -593,6 +767,7 @@ def build_today(engine) -> dict:
         "lii": [_slot(x, "lii", f"lii{i + 1}") for i, x in enumerate(lii[:2])],
         "observe": observe,
         "aim_latest": [_slot(x, "aim", f"aim{i + 1}") for i, x in enumerate(aim[:6])],
+        "store": [_slot(x, "store", f"store{i + 1}") for i, x in enumerate((snaps.get("store") or {}).get("items", [])[:4])],
         "service_images": {},
         "news": news_items(engine),
         "status": status,
@@ -607,7 +782,7 @@ def portal_today(response: Response):
     except Exception as e:  # noqa: BLE001 — 500 대신 빈 응답(포털은 빈 상태로도 정상 표시)
         logger.warning("[portal] today 실패: %s", str(e)[:160])
         return {"date": datetime.now(KST).date().isoformat(), "generated_at": None, "discover": [], "lii": [], "observe": {
-            "all": [], "place": [], "taste": [], "plant": [], "mind": [], "future": []}, "aim_latest": [],
+            "all": [], "place": [], "taste": [], "plant": [], "mind": [], "future": []}, "aim_latest": [], "store": [],
             "service_images": {}, "news": [], "status": {"error": True}}
 
 
