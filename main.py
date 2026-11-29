@@ -150,6 +150,9 @@ app = FastAPI()
 # 네모네 포털(/) 데이터 API — 서비스별 피드 스냅샷 + 통합 조회(GET /portal/today), 클릭 기록(POST /portal/click)
 import portal
 app.include_router(portal.router)
+# 키워드 레이더 — 미식 글감 후보(네이버 검색광고 API) 관리자 API. 일일 갱신·텔레그램은 아래 start()에서 등록.
+import keyword_radar
+app.include_router(keyword_radar.router)
 
 # 업로드 용량 제한 확장 (50MB)
 @app.middleware("http")
@@ -937,6 +940,7 @@ ranking_scheduler.start()
 # 포털 피드 수집(30분 주기 + 기동 직후 1회) — 서비스별 실패는 서로 영향 없고 기존 스냅샷을 유지한다
 portal.set_aim_ranking_provider(lambda: _top_ranking_cache)  # 포털의 '이번 주 인기 글'은 맛매치 주간 랭킹 캐시를 그대로 쓴다
 portal.start(ranking_scheduler, engine)
+keyword_radar.start(ranking_scheduler, engine)   # 매일 KST 09:10 갱신(검색광고 키는 서버 .env)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8080)

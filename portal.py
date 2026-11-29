@@ -48,6 +48,8 @@ PODCAST_COVER_LOCAL = "/portal/podcast-cover.jpg"   # 3000px(1.4MB) 커버를 80
 PODCAST_URL = "https://podcasts.apple.com/kr/podcast/%EB%A7%9B%EC%9D%98%EB%AC%B8%EB%AA%85%EC%82%AC-%EB%84%A4%EB%AA%A8%EB%84%A4aim/id1861121835"
 BLOG_RSS = "https://rss.blog.naver.com/nemoneaim.xml"
 BLOG_URL = "https://blog.naver.com/nemoneaim"
+SANTA_STORIES_API = "https://santa.nemoneai.com/api/stories?size=5"       # 산타의 수다 — 산타 서비스 공개 API(published만 내려감)
+SANTA_STORIES_URL = "https://santa.nemoneai.com/guide/stories"
 # 오늘의 채널 썸네일은 외부 플랫폼 이미지라 별도 허용 목록(서비스 피드의 '자체 스토리지만' 규칙과 분리)
 CHANNEL_IMAGE_HOSTS = ("i.ytimg.com", "i1.ytimg.com", "i2.ytimg.com", "i3.ytimg.com", "img.youtube.com",
                        "d3t3ozftmdmh3i.cloudfront.net", "blogthumb.pstatic.net", "postfiles.pstatic.net", "blogpfthumb-phinf.pstatic.net")
@@ -95,7 +97,9 @@ def _channel_image(url: Optional[str]) -> Optional[str]:
     if not url:
         return None
     u = url.replace("http://", "https://", 1)
-    return u if urllib.parse.urlparse(u).netloc.lower() in CHANNEL_IMAGE_HOSTS else None
+    host = urllib.parse.urlparse(u).netloc.lower()
+    # 유튜브 썸네일 서버는 i1~i4.ytimg.com을 영상마다 달리 준다(i4가 목록에 없어 2026-11-28 최신 영상 썸네일이 빠졌음) — ytimg.com 하위는 전부 허용
+    return u if (host in CHANNEL_IMAGE_HOSTS or host.endswith(".ytimg.com")) else None
 
 
 def _clean(raw: Optional[str], limit: int = 80) -> str:
@@ -485,8 +489,29 @@ def collect_store(limit: int = 4) -> dict:
     return {"service": "store", "updated_at": datetime.now(KST).isoformat(), "items": rows[:limit]}
 
 
+def collect_santa_stories(limit: int = 5) -> dict:
+    """산타의 수다 — 산타 공개 API의 최신 글(제목·요약·썸네일). 썸네일은 자체 스토리지(storage.googleapis.com)만 통과."""
+    data = json.loads(_get_text(SANTA_STORIES_API))
+    items = []
+    for it in (data.get("items") or [])[:limit]:
+        slug = it.get("slug") or ""
+        title = _clean(it.get("title"), 90)
+        if not slug or not title:
+            continue
+        pub = None
+        try:
+            pub = datetime.fromisoformat(str(it.get("published_at")).replace("Z", "+00:00")).astimezone(KST).isoformat()
+        except Exception:  # noqa: BLE001
+            pass
+        items.append({
+            "id": slug, "title": title, "summary": _clean(it.get("summary"), 70), "image": _image_ok(it.get("thumb_url")),
+            "url": f"{SANTA_STORIES_URL}/{urllib.parse.quote(slug)}", "category": "SANTA", "badge": None, "tags": [], "published_at": pub,
+        })
+    return {"service": "santa_stories", "updated_at": datetime.now(KST).isoformat(), "items": items}
+
+
 COLLECTORS = {"pace": collect_pace, "plants": collect_plants, "plants_magazine": collect_plants_magazine, "lii": collect_lii,
-              "youtube": collect_youtube, "podcast": collect_podcast, "blog": collect_blog}
+              "youtube": collect_youtube, "podcast": collect_podcast, "blog": collect_blog, "santa_stories": collect_santa_stories}
 # ───────────────────────── 스냅샷 저장 ─────────────────────────
 def init_tables(engine) -> None:
     global _engine
@@ -674,7 +699,7 @@ def news_items(engine, limit: int = 4) -> list:
 
 
 # ───────────────────────── 통합 응답 ─────────────────────────
-SERVICE_LABEL = {"pace": "네모네 PACE", "aim": "네모네 AIM", "plants": "네모네 Plants", "lii": "네모네 LII", "store": "네모네스토어"}
+SERVICE_LABEL = {"pace": "네모네 PACE", "aim": "네모네 AIM", "plants": "네모네 Plants", "lii": "네모네 LII", "store": "네모네스토어", "santa_stories": "산타의 수다"}
 
 
 def _slot(item: dict, service: str, slot: str) -> dict:
@@ -752,12 +777,13 @@ def build_today(engine) -> dict:
     observe = {"all": [dict(m, slot=f"obs_all{i + 1}") for i, m in enumerate(mixed)], **observe_pool}
 
     status = {k: ("ok" if (snaps.get(k) or {}).get("_ok") and (snaps.get(k) or {}).get("items") else "stale" if snaps.get(k) else "empty")
-              for k in ("pace", "plants", "plants_magazine", "plants_top", "lii", "youtube", "podcast", "blog", "store")}
+              for k in ("pace", "plants", "plants_magazine", "plants_top", "lii", "youtube", "podcast", "blog", "santa_stories", "store")}
     status["aim"] = "ok" if aim else "empty"
     channels = [p for p in (
         _panel("youtube", "YOUTUBE", "유튜브", "맛의문명사 | 네모네AIM 채널", YOUTUBE_CHANNEL_URL, "youtube", (snaps.get("youtube") or {}).get("items", []), False),
         _panel("podcast", "PODCAST", "팟캐스트", "맛의문명사 에피소드", PODCAST_URL, "podcast", (snaps.get("podcast") or {}).get("items", []), False),
         _panel("blog", "BLOG", "네이버 블로그", "네모네AIM 블로그", BLOG_URL, "blog", (snaps.get("blog") or {}).get("items", []), False),
+        _panel("santa_stories", "SANTA", "산타의 수다", "산타 할아버지가 들려주는 크리스마스 이야기", SANTA_STORIES_URL, "santa_stories", (snaps.get("santa_stories") or {}).get("items", []), False),
     ) if p]
     return {
         "date": datetime.now(KST).date().isoformat(),
