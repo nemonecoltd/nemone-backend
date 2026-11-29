@@ -940,7 +940,7 @@ ranking_scheduler.start()
 # 포털 피드 수집(30분 주기 + 기동 직후 1회) — 서비스별 실패는 서로 영향 없고 기존 스냅샷을 유지한다
 portal.set_aim_ranking_provider(lambda: _top_ranking_cache)  # 포털의 '이번 주 인기 글'은 맛매치 주간 랭킹 캐시를 그대로 쓴다
 portal.start(ranking_scheduler, engine)
-keyword_radar.start(ranking_scheduler, engine)   # 매일 KST 09:10 갱신(검색광고 키는 서버 .env)
+keyword_radar.start(ranking_scheduler, engine)   # 매일 KST 06:10 갱신(검색광고 키는 서버 .env)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8080)

@@ -1,7 +1,7 @@
 """키워드 레이더 — 네이버 검색광고 API(키워드 도구)로 맛매치 미식 글감 후보를 매일 갱신한다(2026-11-29).
 
 - 후보 = 월 검색 수 MIN_TOTAL~MAX_TOTAL · 광고 경쟁도 '낮음' · 아직 상태가 open인 키워드(사용자 기준 "경쟁 낮음, 월 400회 이상"). 상한은 근처카페(43만)·빼빼로 같은 거대 일반어가 상위를 채우는 것을 막는다. 정렬은 월 검색 수 큰 순.
-- 매일(KST 09:10) 한 번: ①연관 키워드 자동 확장(아직 확장 안 한 상위 후보 EXPAND_PER_RUN개를 힌트로 호출) ②맛매치 글 제목에 키워드가 들어간 글이 있으면 자동 '작성함' 처리 ③상위 3개를 텔레그램으로 알림.
+- 매일(KST 06:10) 한 번: ①연관 키워드 자동 확장(아직 확장 안 한 상위 후보 EXPAND_PER_RUN개를 힌트로 호출) ②맛매치 글 제목에 키워드가 들어간 글이 있으면 자동 '작성함' 처리 ③상위 3개를 텔레그램으로 알림.
 - 관리자 화면(/keywords)에서 후보 상위 20개를 보고 '작성함'·'제외'로 체크하면 목록에서 빠진다. 확장 결과는 브랜드·매장도 섞이지만 사용자 결정으로 그대로 둔다(NOISE만 최소한으로 거름).
 - 검색광고 API 키는 서버 .env(NAVER_SEARCHAD_ACCESS/SECRET/CUSTOMER)에만 둔다. 키가 없으면 갱신은 건너뛰고 나머지(자동 제거·목록)는 동작한다.
 """
@@ -276,7 +276,7 @@ _engine = None
 
 
 def start(scheduler, engine) -> None:
-    """서버 기동 시: 테이블·시드 준비 + 자동 제거 1회(API 호출 없음) + 매일 KST 09:10(=UTC 00:10) 갱신. 기동 때 API를 부르지 않는다(재시작 폭주 방지)."""
+    """서버 기동 시: 테이블·시드 준비 + 자동 제거 1회(API 호출 없음) + 매일 KST 06:10(=UTC 21:10, 전날) 갱신. 기동 때 API를 부르지 않는다(재시작 폭주 방지)."""
     global _engine
     _engine = engine
     with engine.begin() as conn:
@@ -284,7 +284,7 @@ def start(scheduler, engine) -> None:
         seeded = load_seed_if_empty(conn)
         if seeded:
             logger.info("[keyword_radar] 시드 %d개 적재", seeded)
-    scheduler.add_job(daily_job, "cron", hour=0, minute=10, id="keyword_radar_daily", kwargs={"engine": engine}, max_instances=1, coalesce=True)
+    scheduler.add_job(daily_job, "cron", hour=21, minute=10, id="keyword_radar_daily", kwargs={"engine": engine}, max_instances=1, coalesce=True)
 
     def _boot_auto_done():
         try:
