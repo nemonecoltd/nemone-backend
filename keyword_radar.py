@@ -1,7 +1,7 @@
 """키워드 레이더 — 네이버 검색광고 API(키워드 도구)로 맛매치 미식 글감 후보를 매일 갱신한다(2026-11-29).
 
-- 후보 = 월 검색 수 MIN_TOTAL~MAX_TOTAL · 광고 경쟁도 '낮음' · 아직 상태가 open인 키워드(사용자 기준 "경쟁 낮음, 월 400회 이상"). 상한은 근처카페(43만)·빼빼로 같은 거대 일반어가 상위를 채우는 것을 막는다. 정렬은 월 검색 수 큰 순.
-- 매일(KST 06:10) 한 번: ①연관 키워드 자동 확장(아직 확장 안 한 상위 후보 EXPAND_PER_RUN개를 힌트로 호출) ②맛매치 글 제목에 키워드가 들어간 글이 있으면 자동 '작성함' 처리 ③상위 3개를 텔레그램으로 알림.
+- 후보 = 월 검색 수 MIN_TOTAL~MAX_TOTAL · 광고 경쟁도 '낮음' · 아직 상태가 open인 키워드(사용자 기준 "경쟁 낮음, 월 400회 이상"). 상한은 근처카페(43만)·빼빼로 같은 거대 일반어가 상위를 채우는 것을 막는다. 관리자 화면은 두 탭: **수동**(source 'seed'=직접 고른 음식명 + 'manual'=관리자가 입력창으로 추가한 키워드, manual은 기준과 무관하게 항상 표시)과 **자동**(source 'related'=연관 확장, 프랜차이즈·매장이 많음). 텔레그램·전체 정렬은 수동 탭이 먼저, 각각 월 검색 수 큰 순(2026-11-30 사용자 결정).
+- 매일(KST 06:10) 한 번: ①연관 키워드 자동 확장(직접 고른 음식명 중 아직 확장 안 한 EXPAND_PER_RUN개를 힌트로 호출 — 연관 키워드에서 다시 확장하지 않아 프랜차이즈가 연쇄로 불어나지 않는다) ②맛매치 글 제목에 키워드가 들어간 글이 있으면 자동 '작성함' 처리 ③상위 3개를 텔레그램으로 알림.
 - 관리자 화면(/keywords)에서 후보 상위 20개를 보고 '작성함'·'제외'로 체크하면 목록에서 빠진다. 확장 결과는 브랜드·매장도 섞이지만 사용자 결정으로 그대로 둔다(NOISE만 최소한으로 거름).
 - 검색광고 API 키는 서버 .env(NAVER_SEARCHAD_ACCESS/SECRET/CUSTOMER)에만 둔다. 키가 없으면 갱신은 건너뛰고 나머지(자동 제거·목록)는 동작한다.
 """
@@ -144,11 +144,12 @@ def upsert_rows(conn, rows: list, now: datetime, default_source: str = "related"
 
 
 def pick_seeds(conn, n: int = EXPAND_PER_RUN) -> list:
-    """아직 연관 확장을 안 한 후보 중 검색 수 큰 순(직접 고른 시드가 먼저)."""
+    """아직 연관 확장을 안 한 수동 키워드 중 검색 수 큰 순(직접 추가한 manual은 먼저). 연관 키워드는 다시 확장하지 않는다."""
     rows = conn.execute(text("""
         SELECT keyword FROM keyword_radar
-        WHERE seeded_at IS NULL AND total >= :min AND total <= :max AND comp = '낮음' AND status != 'skip'
-        ORDER BY (CASE WHEN source = 'seed' THEN 0 ELSE 1 END), total DESC
+        WHERE seeded_at IS NULL AND status != 'skip' AND (source = 'manual' OR
+              (source = 'seed' AND total >= :min AND total <= :max AND comp = '낮음'))
+        ORDER BY (CASE WHEN source = 'manual' THEN 0 ELSE 1 END), total DESC
         LIMIT :n
     """), {"min": MIN_TOTAL, "max": MAX_TOTAL, "n": n}).fetchall()
     return [r[0] for r in rows]
@@ -174,13 +175,23 @@ def auto_done(conn, posts: list, now: Optional[datetime] = None) -> int:
     return n
 
 
-def candidates(conn, limit: int = TOP_N) -> list:
-    rows = conn.execute(text("""
-        SELECT keyword, total, pc, mobile, comp, first_seen, last_sent FROM keyword_radar
-        WHERE status = 'open' AND total >= :min AND total <= :max AND comp = '낮음'
-    """), {"min": MIN_TOTAL, "max": MAX_TOTAL}).fetchall()
-    out = [dict(keyword=r[0], total=r[1], pc=r[2], mobile=r[3], comp=r[4], first_seen=str(r[5])[:10], last_sent=r[6]) for r in rows]
-    out.sort(key=lambda x: (-score(x["total"], x["comp"]), x["keyword"]))
+def _qualifies(total: int, comp: Optional[str]) -> bool:
+    return MIN_TOTAL <= total <= MAX_TOTAL and comp == "낮음"
+
+
+def candidates(conn, limit: int = TOP_N, tier: Optional[str] = None) -> list:
+    """tier: 'manual'(직접 고른 음식명+직접 추가), 'auto'(연관 확장), None=둘 다(수동 먼저). manual 출처는 기준과 무관하게 항상 포함."""
+    rows = conn.execute(text("SELECT keyword, total, pc, mobile, comp, first_seen, last_sent, source FROM keyword_radar WHERE status = 'open'")).fetchall()
+    out = []
+    for r in rows:
+        src = r[7]
+        t = "auto" if src == "related" else "manual"
+        if tier and t != tier:
+            continue
+        if src != "manual" and not _qualifies(r[1], r[4]):
+            continue
+        out.append(dict(keyword=r[0], total=r[1], pc=r[2], mobile=r[3], comp=r[4], first_seen=str(r[5])[:10], last_sent=r[6], source=src, tier=t))
+    out.sort(key=lambda x: (0 if x["tier"] == "manual" else 1, -score(x["total"], x["comp"]), x["keyword"]))
     return out[:limit]
 
 
@@ -188,10 +199,13 @@ def counts(conn) -> dict:
     d = {s: 0 for s in STATUSES}
     for s, c in conn.execute(text("SELECT status, COUNT(*) FROM keyword_radar GROUP BY status")).fetchall():
         d[s] = c
-    d["candidates"] = len(candidates(conn, 100000))
+    allc = candidates(conn, 100000)
+    d["candidates"] = len(allc)
+    d["manual"] = sum(1 for c in allc if c["tier"] == "manual")
+    d["auto"] = d["candidates"] - d["manual"]
     last = conn.execute(text("SELECT MAX(measured_at) FROM keyword_radar")).scalar()
     d["last_measured"] = str(last)[:16] if last else None
-    d["seeds_left"] = conn.execute(text("SELECT COUNT(*) FROM keyword_radar WHERE seeded_at IS NULL AND total >= :m AND total <= :x AND comp = '낮음' AND status != 'skip'"), {"m": MIN_TOTAL, "x": MAX_TOTAL}).scalar()
+    d["seeds_left"] = conn.execute(text("SELECT COUNT(*) FROM keyword_radar WHERE seeded_at IS NULL AND status != 'skip' AND (source = 'manual' OR (source = 'seed' AND total >= :m AND total <= :x AND comp = '낮음'))"), {"m": MIN_TOTAL, "x": MAX_TOTAL}).scalar()
     return d
 
 
@@ -303,10 +317,12 @@ class StatusBody(BaseModel):
 
 
 @router.get("")
-def admin_list(limit: int = TOP_N):
+def admin_list(limit: int = TOP_N, tier: str = "manual"):
     limit = max(1, min(limit, 100))
+    if tier not in ("manual", "auto"):
+        raise HTTPException(status_code=400, detail="tier는 manual/auto 중 하나")
     with _engine.connect() as conn:
-        items = candidates(conn, limit)
+        items = candidates(conn, limit, tier)
         for c in items:
             c.pop("last_sent", None)
         recent = conn.execute(text("""
@@ -327,6 +343,50 @@ def admin_set_status(body: StatusBody):
         if not res.rowcount:
             raise HTTPException(status_code=404, detail="없는 키워드")
     return {"ok": True}
+
+
+class AddBody(BaseModel):
+    keywords: list
+
+
+def add_manual(engine, keywords: list, cfg: Optional[dict] = None) -> list:
+    """관리자가 직접 넣은 키워드를 검색광고 API로 재서 수동 탭에 넣는다(이미 있으면 수동으로 승격·다시 열기). 최대 20개."""
+    cfg = cfg or _cfg()
+    if not cfg:
+        raise RuntimeError("검색광고 API 키 없음")
+    kws = list(dict.fromkeys(norm(k) for k in keywords if norm(k)))[:20]
+    results = []
+    for i in range(0, len(kws), 5):
+        chunk = kws[i:i + 5]
+        data = keywordstool(chunk, cfg)
+        by = {norm(r["relKeyword"]): r for r in data}
+        now = now_kst()
+        with engine.begin() as conn:
+            for k in chunk:
+                r = by.get(k)
+                pc, mo, comp = (_num(r["monthlyPcQcCnt"]), _num(r["monthlyMobileQcCnt"]), r["compIdx"]) if r else (0, 0, None)
+                conn.execute(text("""
+                    INSERT INTO keyword_radar (keyword, total, pc, mobile, comp, source, status, first_seen, measured_at, status_at)
+                    VALUES (:k, :t, :p, :m, :c, 'manual', 'open', :now, :now, :now)
+                    ON CONFLICT (keyword) DO UPDATE SET total = :t, pc = :p, mobile = :m, comp = :c, source = 'manual',
+                        status = 'open', done_by = NULL, seeded_at = NULL, measured_at = :now
+                """), {"k": k, "t": pc + mo, "p": pc, "m": mo, "c": comp, "now": now})
+                results.append({"keyword": k, "total": pc + mo, "comp": comp, "measured": bool(r)})
+            upsert_rows(conn, [x for x in data if norm(x["relKeyword"]) not in chunk], now)   # 연관 키워드는 자동 탭 재료로 함께 저장
+        time.sleep(0.6)
+    return results
+
+
+@router.post("/add")
+def admin_add(body: AddBody):
+    if not _cfg():
+        raise HTTPException(status_code=503, detail="검색광고 API 키가 서버에 없습니다")
+    try:
+        results = add_manual(_engine, [str(k) for k in body.keywords])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[keyword_radar] 수동 추가 실패: %s", str(e)[:120])
+        raise HTTPException(status_code=502, detail="네이버 API 호출에 실패했습니다")
+    return {"results": results}
 
 
 @router.post("/run")

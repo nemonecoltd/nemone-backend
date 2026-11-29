@@ -59,6 +59,13 @@ def test_upsert_keeps_status_and_seeded(engine):
     assert (r[0], r[1], r[2]) == (1300, "중간", "skip") and r[3] is not None
 
 
+def test_candidates_seeds_first_then_related_each_by_volume(engine):
+    put(engine, [row("연관큼", pc=5000, mo=5000), row("시드작음", pc=100, mo=300, source="seed"), row("시드큼", pc=500, mo=900, source="seed"), row("연관작음", pc=200, mo=300)])
+    with engine.connect() as conn:
+        got = [c["keyword"] for c in kr.candidates(conn)]
+    assert got == ["시드큼", "시드작음", "연관큼", "연관작음"]
+
+
 def test_candidates_low_comp_range_and_volume_order(engine):
     put(engine, [row("큰낮음", pc=500, mo=1500, comp="낮음"),
                  row("작은낮음", pc=100, mo=400, comp="낮음"),
@@ -87,13 +94,15 @@ def test_auto_done_matches_title_ignoring_spaces_and_only_open(engine):
         assert conn.execute(text("SELECT status FROM keyword_radar WHERE keyword='제외됨'")).scalar() == "skip"   # 수동 제외는 그대로
 
 
-def test_pick_seeds_prefers_chosen_seeds_then_volume_and_skips_done(engine):
-    put(engine, [row("큰연관", pc=2000, mo=2000), row("작은시드", pc=300, mo=300, source="seed"), row("확장끝", pc=900, mo=900), row("제외", pc=900, mo=900), row("높음", pc=900, mo=900, comp="높음"), row("중간", pc=900, mo=900, comp="중간"), row("거대", pc=20000, mo=20000)])
+def test_pick_seeds_only_chosen_seeds_by_volume_and_skips_done(engine):
+    put(engine, [row("큰연관", pc=2000, mo=2000), row("작은시드", pc=300, mo=300, source="seed"), row("큰시드", pc=700, mo=900, source="seed"),
+                 row("확장끝", pc=900, mo=900, source="seed"), row("제외", pc=900, mo=900, source="seed"), row("높음", pc=900, mo=900, comp="높음", source="seed"),
+                 row("중간", pc=900, mo=900, comp="중간", source="seed"), row("거대", pc=20000, mo=20000, source="seed")])
     with engine.begin() as conn:
         conn.execute(text("UPDATE keyword_radar SET seeded_at=:n WHERE keyword='확장끝'"), {"n": NOW})
         conn.execute(text("UPDATE keyword_radar SET status='skip' WHERE keyword='제외'"))
         seeds = kr.pick_seeds(conn, 10)
-    assert seeds == ["작은시드", "큰연관"]
+    assert seeds == ["큰시드", "작은시드"]      # 연관 키워드(큰연관)는 다시 확장하지 않는다
 
 
 def test_pick_for_telegram_skips_recent_and_falls_back(engine):
@@ -114,7 +123,7 @@ def test_format_message():
 
 
 def test_run_refresh_expands_marks_seeded_and_auto_dones(engine, monkeypatch):
-    put(engine, [row("락사", pc=900, mo=900, source="seed"), row("새연관", pc=500, mo=500)])
+    put(engine, [row("락사", pc=900, mo=900, source="seed"), row("새연관", pc=500, mo=500)])   # 새연관은 연관 키워드라 확장 대상이 아님
     with engine.begin() as conn:
         conn.execute(text("INSERT INTO posts (id, title) VALUES (5, '말레이시아 락사 한 그릇')"))
     calls = []
@@ -127,9 +136,9 @@ def test_run_refresh_expands_marks_seeded_and_auto_dones(engine, monkeypatch):
     monkeypatch.setattr(kr, "keywordstool", fake_tool)
     monkeypatch.setattr(kr.time, "sleep", lambda *_: None)
     s = kr.run_refresh(engine, expand=10)
-    assert calls == [["락사", "새연관"]] and s["calls"] == 1 and s["upserted"] == 2 and s["auto_done"] == 1
+    assert calls == [["락사"]] and s["calls"] == 1 and s["upserted"] == 2 and s["auto_done"] == 1
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT COUNT(*) FROM keyword_radar WHERE seeded_at IS NOT NULL")).scalar() == 2
+        assert conn.execute(text("SELECT COUNT(*) FROM keyword_radar WHERE seeded_at IS NOT NULL")).scalar() == 1
         assert conn.execute(text("SELECT total FROM keyword_radar WHERE keyword='락사'")).scalar() == 2200       # 최신 측정으로 갱신
         assert conn.execute(text("SELECT status FROM keyword_radar WHERE keyword='락사'")).scalar() == "done"     # 제목 매칭
 
@@ -196,12 +205,82 @@ def test_admin_requires_secret(client):
 
 def test_admin_list_and_status_flow(client, engine):
     put(engine, [row("슈니첼", pc=1000, mo=2000), row("타진", pc=500, mo=1000)])
-    r = client.get("/admin/keyword-radar?limit=20", headers=H).json()
+    r = client.get("/admin/keyword-radar?limit=20&tier=auto", headers=H).json()
     assert [i["keyword"] for i in r["items"]] == ["슈니첼", "타진"] and r["counts"]["candidates"] == 2
     assert client.post("/admin/keyword-radar/status", json={"keyword": "슈니첼", "status": "done"}, headers=H).status_code == 200
-    r = client.get("/admin/keyword-radar", headers=H).json()
+    r = client.get("/admin/keyword-radar?tier=auto", headers=H).json()
     assert [i["keyword"] for i in r["items"]] == ["타진"] and r["recent"][0]["keyword"] == "슈니첼" and r["recent"][0]["done_by"] == "manual"
     client.post("/admin/keyword-radar/status", json={"keyword": "슈니첼", "status": "open"}, headers=H)
-    assert len(client.get("/admin/keyword-radar", headers=H).json()["items"]) == 2   # 되돌리기
+    assert len(client.get("/admin/keyword-radar?tier=auto", headers=H).json()["items"]) == 2   # 되돌리기
     assert client.post("/admin/keyword-radar/status", json={"keyword": "슈니첼", "status": "bad"}, headers=H).status_code == 400
     assert client.post("/admin/keyword-radar/status", json={"keyword": "없음", "status": "done"}, headers=H).status_code == 404
+
+
+def test_candidates_tiers_manual_always_shown_auto_only_related(engine):
+    put(engine, [row("시드", pc=500, mo=900, source="seed"), row("시드중간", pc=500, mo=900, comp="중간", source="seed"),
+                 row("직접높음", pc=10, mo=20, comp="높음", source="manual"),       # manual은 기준과 무관하게 표시(검색 수 30이어도 저장되도록 아래서 직접 삽입)
+                 row("연관", pc=800, mo=900), row("연관중간", pc=800, mo=900, comp="중간")])
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO keyword_radar (keyword,total,pc,mobile,comp,source,first_seen,measured_at) VALUES ('직접작음',30,10,20,'높음','manual',:n,:n)"), {"n": NOW})
+    with engine.connect() as conn:
+        man = [c["keyword"] for c in kr.candidates(conn, 100, "manual")]
+        auto = [c["keyword"] for c in kr.candidates(conn, 100, "auto")]
+        allc = [c["keyword"] for c in kr.candidates(conn, 100)]
+        cnt = kr.counts(conn)
+    assert man == ["시드", "직접작음"] and auto == ["연관"]
+    assert allc == ["시드", "직접작음", "연관"] and cnt["manual"] == 2 and cnt["auto"] == 1
+
+
+def test_pick_seeds_includes_manual_first_regardless_of_filters(engine):
+    put(engine, [row("시드큼", pc=700, mo=900, source="seed")])
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO keyword_radar (keyword,total,pc,mobile,comp,source,first_seen,measured_at) VALUES ('직접작음',30,10,20,'높음','manual',:n,:n)"), {"n": NOW})
+        assert kr.pick_seeds(conn, 10) == ["직접작음", "시드큼"]
+
+
+def test_add_manual_measures_normalizes_promotes_and_reopens(engine, monkeypatch):
+    put(engine, [row("락사", pc=100, mo=300), row("타진", pc=100, mo=300)])       # 연관으로 이미 있음
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE keyword_radar SET status='skip', seeded_at=:n WHERE keyword='타진'"), {"n": NOW})
+    calls = []
+
+    def fake(hints, cfg=None):
+        calls.append(list(hints))
+        out = [{"relKeyword": "락사", "monthlyPcQcCnt": 1000, "monthlyMobileQcCnt": 1700, "compIdx": "낮음"},
+               {"relKeyword": "타진", "monthlyPcQcCnt": "< 10", "monthlyMobileQcCnt": 3000, "compIdx": "낮음"},
+               {"relKeyword": "락사맛집", "monthlyPcQcCnt": 400, "monthlyMobileQcCnt": 600, "compIdx": "중간"}]
+        return out
+    monkeypatch.setattr(kr, "keywordstool", fake)
+    monkeypatch.setattr(kr.time, "sleep", lambda *_: None)
+    res = kr.add_manual(engine, ["락 사", "타진", "타진", "없는음식", " "], cfg={"x": 1})
+    assert calls == [["락사", "타진", "없는음식"]]                                  # 공백 제거·중복 제거·빈 값 제외, 한 묶음
+    by = {r["keyword"]: r for r in res}
+    assert by["락사"]["total"] == 2700 and by["락사"]["measured"] and by["타진"]["total"] == 3005
+    assert by["없는음식"]["total"] == 0 and by["없는음식"]["measured"] is False      # 네이버 측정값 없음 — 그래도 수동 탭에 들어간다
+    with engine.connect() as conn:
+        r = conn.execute(text("SELECT source, status, seeded_at FROM keyword_radar WHERE keyword='타진'")).fetchone()
+        assert tuple(r) == ("manual", "open", None)                                 # 승격 + 제외였던 것 다시 열림 + 확장 대상 복귀
+        assert conn.execute(text("SELECT source FROM keyword_radar WHERE keyword='락사맛집'")).scalar() == "related"   # 함께 온 연관어는 자동 탭 재료로
+        assert "없는음식" in [c["keyword"] for c in kr.candidates(conn, 100, "manual")]
+
+
+def test_add_manual_caps_at_20_and_chunks_by_5(engine, monkeypatch):
+    calls = []
+    monkeypatch.setattr(kr, "keywordstool", lambda h, cfg=None: calls.append(list(h)) or [])
+    monkeypatch.setattr(kr.time, "sleep", lambda *_: None)
+    res = kr.add_manual(engine, [f"음식{i}" for i in range(30)], cfg={"x": 1})
+    assert len(res) == 20 and [len(c) for c in calls] == [5, 5, 5, 5]
+
+
+def test_admin_add_and_tier_api(client, engine, monkeypatch):
+    assert client.post("/admin/keyword-radar/add", json={"keywords": ["락사"]}, headers=H).status_code == 503   # 서버 키 없음
+    monkeypatch.setattr(kr, "_cfg", lambda: {"access": "a", "secret": "s", "customer": "c"})
+    monkeypatch.setattr(kr, "keywordstool", lambda h, cfg=None: [{"relKeyword": "락사", "monthlyPcQcCnt": 500, "monthlyMobileQcCnt": 700, "compIdx": "중간"}])
+    monkeypatch.setattr(kr.time, "sleep", lambda *_: None)
+    r = client.post("/admin/keyword-radar/add", json={"keywords": ["락사"]}, headers=H)
+    assert r.status_code == 200 and r.json()["results"][0]["total"] == 1200
+    man = client.get("/admin/keyword-radar?tier=manual", headers=H).json()
+    assert [i["keyword"] for i in man["items"]] == ["락사"] and man["counts"]["manual"] == 1       # 경쟁 중간이어도 직접 추가는 보인다
+    assert client.get("/admin/keyword-radar?tier=auto", headers=H).json()["items"] == []
+    assert client.get("/admin/keyword-radar?tier=bad", headers=H).status_code == 400
+    assert client.post("/admin/keyword-radar/add", json={"keywords": ["락사"]}).status_code == 401
