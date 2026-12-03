@@ -135,6 +135,11 @@ class PostView(Base):
     post_id = Column(Integer, ForeignKey("posts.id"), index=True)
     viewed_at = Column(DateTime, default=func.now(), index=True)
 
+# 전자책 판매 모델(products/entitlements/reading_progress) — create_all 전에 정의해야
+# 테이블이 함께 생성된다(지시서 5-1장)
+import books_api
+Product, Entitlement, ReadingProgress = books_api.define_models(Base)
+
 Base.metadata.create_all(bind=engine)
 
 # create_all은 기존 테이블에 새 컬럼을 추가해주지 않는다(신규 테이블 생성만) — 이미 있는
@@ -257,7 +262,7 @@ def rehost_body_images(body_text: str) -> str:
     return body_text
 
 
-# Nginx에서 CORS(Access-Control-Allow-Origin: *)를 이미 추가하고 있으므로, 
+# Nginx에서 CORS(Access-Control-Allow-Origin: *)를 이미 추가하고 있으므로,
 # 백엔드에서는 중복 추가를 방지하기 위해 CORSMiddleware를 사용하지 않습니다.
 # 대신 브라우저의 OPTIONS(Preflight) 요청에 200 OK만 응답하도록 라우팅합니다.
 @app.options("/{full_path:path}")
@@ -278,6 +283,18 @@ NEWS_SECRET_KEY = os.getenv("NEWS_SECRET_KEY")
 async def verify_admin(x_admin_secret: Optional[str] = Header(None)):
     if not ADMIN_SECRET_KEY or x_admin_secret != ADMIN_SECRET_KEY:
         raise HTTPException(status_code=403, detail="Forbidden")
+
+# 전자책 권한 API 연결 — 모델과 get_db를 주입한 뒤 라우터를 등록한다.
+# (books_api는 main.py를 import하지 않는다 — 순환 참조 방지)
+books_api.bind(Product, Entitlement, ReadingProgress, get_db)
+books_api.register_admin_routes(books_api.router, verify_admin)
+app.include_router(books_api.router)
+
+# 전자책 주문·결제(토스페이먼츠) — 지시서 Phase 2. 테이블·컬럼·상품 시드는 init_schema가 멱등으로 맞춘다(create_all 뒤).
+import orders_api
+orders_api.init_schema(engine)
+orders_api.bind(engine, verify_admin)
+app.include_router(orders_api.router)
 
 # --- API 엔드포인트 (오직 Form 데이터만 받는 안정적인 구조) ---
 
@@ -941,6 +958,7 @@ ranking_scheduler.start()
 portal.set_aim_ranking_provider(lambda: _top_ranking_cache)  # 포털의 '이번 주 인기 글'은 맛매치 주간 랭킹 캐시를 그대로 쓴다
 portal.start(ranking_scheduler, engine)
 keyword_radar.start(ranking_scheduler, engine)   # 매일 KST 06:10 갱신(검색광고 키는 서버 .env)
+orders_api.start(ranking_scheduler)              # 결제 복구 잡(2분) — 서버 .env에 ORDERS_RECOVERY=1이 있을 때만 동작
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8080)
