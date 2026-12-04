@@ -450,10 +450,40 @@ def post_confirm(payload: ConfirmIn, viewer: dict = Depends(verify_supabase_user
 
 @router.get("/orders/me")
 def my_orders(viewer: dict = Depends(verify_supabase_user)):
+    """내 주문 목록. refundable: 지금 고객이 직접 환불 신청할 수 있는가(결제 7일 이내 + 유료 본문 열람 전) — 화면의 환불 버튼 표시 기준이며
+    실제 판단은 환불 요청 때 서버가 다시 한다."""
     with eng().connect() as c:
-        rows = c.execute(text("""SELECT id, product_id, amount, status, method, approved_at, refunded_at, receipt_url, created_at
-            FROM orders WHERE user_id = :u ORDER BY created_at DESC LIMIT 50"""), {"u": viewer["id"]}).mappings().all()
-    return [dict(r) for r in rows]
+        rows = c.execute(text("""SELECT o.id, o.product_id, o.amount, o.status, o.method, o.approved_at, o.refunded_at, o.receipt_url, o.created_at,
+                (SELECT MIN(e.first_accessed_at) FROM entitlements e WHERE e.order_id = o.id) AS first_accessed_at
+            FROM orders o WHERE o.user_id = :u ORDER BY o.created_at DESC LIMIT 50"""), {"u": viewer["id"]}).mappings().all()
+    now = datetime.now(timezone.utc)
+    out = []
+    for r in rows:
+        d = dict(r)
+        fa = d.pop("first_accessed_at")
+        d["refundable"] = bool(d["status"] == "paid" and d["approved_at"] and fa is None and now - d["approved_at"] <= timedelta(days=REFUND_WINDOW_DAYS))
+        d["accessed"] = fa is not None
+        out.append(d)
+    return out
+
+
+@router.post("/orders/{order_id}/refund")
+def user_refund(order_id: str, viewer: dict = Depends(verify_supabase_user)):
+    """고객 직접 환불 신청 — 정책 안(결제 7일 이내 + 유료 본문 열람 전)일 때만 즉시 전액 환불하고 권한을 회수한다.
+    정책 밖이면 환불하지 않고 문의로 안내한다(예외 처리는 관리자가 판단). 본인 주문만 가능."""
+    if not _rate_ok(viewer["id"]):
+        raise HTTPException(429, "요청이 너무 많습니다. 잠시 뒤 다시 시도해 주세요")
+    with eng().connect() as c:
+        o = _order(c, order_id)
+    if not o or o["user_id"] != viewer["id"]:
+        raise HTTPException(404, "주문을 찾을 수 없습니다")
+    try:
+        r = refund_order(eng(), order_id, "고객 환불 신청", admin=f"고객 {viewer.get('email', '')}", force=False)
+    except HTTPException as e:
+        if e.status_code == 409 and isinstance(e.detail, dict) and e.detail.get("warnings"):
+            raise HTTPException(409, "환불 가능 조건(결제일로부터 7일 이내, 유료 본문 열람 전)에 해당하지 않아요. 문의처로 연락해 주세요")
+        raise
+    return {"status": r["status"], "order_id": order_id}
 
 
 @router.post("/payments/webhook")

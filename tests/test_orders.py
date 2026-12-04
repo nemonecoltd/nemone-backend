@@ -332,6 +332,41 @@ def test_refund_already_canceled_at_toss_is_treated_as_success():
     assert row("SELECT count(*) AS n FROM entitlements WHERE user_id = 'u9'")["n"] == 1
 
 
+# ── 고객 환불 ───────────────────────────────────────────────────────────────
+def test_user_refund_flow_and_rebuy():
+    reset(); t, oid = _paid("u-r", "pk-u")
+    as_user("u-r"); cl = TestClient(main.app); oa._rate.clear()
+    lst = cl.get("/orders/me").json()
+    assert lst[0]["refundable"] is True and lst[0]["accessed"] is False                 # 결제 직후·미열람 → 환불 가능
+    as_user("u-other")
+    assert cl.post(f"/orders/{oid}/refund").status_code == 404                           # 남의 주문은 못 건드린다
+    as_user("u-r")
+    assert cl.post(f"/orders/{oid}/refund").json()["status"] == "refunded"
+    assert row("SELECT count(*) AS n FROM entitlements WHERE user_id = 'u-r'")["n"] == 0  # 권한 회수
+    assert cl.get("/orders/me").json()[0]["refundable"] is False
+    assert cl.post(f"/orders/{oid}/refund").json()["status"] == "refunded"                # 두 번 눌러도 안전
+    again = oa.create_order(ENG, "u-r", FULL)                                             # 환불 뒤 다시 구매 가능
+    assert again["order_id"] != oid
+    oa._rate.clear(); reset()
+
+
+def test_user_refund_denied_after_access_or_after_7_days():
+    reset(); t, oid = _paid("u-d", "pk-d")
+    as_user("u-d"); cl = TestClient(main.app); oa._rate.clear()
+    with ENG.begin() as c:
+        c.execute(text("UPDATE entitlements SET first_accessed_at = NOW() WHERE order_id = :i"), {"i": oid})
+    assert cl.get("/orders/me").json()[0]["refundable"] is False and cl.get("/orders/me").json()[0]["accessed"] is True
+    r = cl.post(f"/orders/{oid}/refund")
+    assert r.status_code == 409 and "문의" in r.json()["detail"] and t.n("cancel") == 0     # 열람했으면 자동 환불 안 함
+    reset(); t, oid = _paid("u-d", "pk-d2"); as_user("u-d"); oa._rate.clear()
+    with ENG.begin() as c:
+        c.execute(text("UPDATE orders SET approved_at = NOW() - INTERVAL '8 days' WHERE id = :i"), {"i": oid})
+    assert cl.post(f"/orders/{oid}/refund").status_code == 409 and t.n("cancel") == 0       # 7일 지나면 안 함
+    assert cl.get("/orders/me").json()[0]["refundable"] is False
+    assert row("SELECT count(*) AS n FROM entitlements WHERE user_id = 'u-d'")["n"] == 1      # 권한 유지
+    oa._rate.clear(); reset()
+
+
 # ── 열람 시각 기록 ──────────────────────────────────────────────────────────
 def test_first_access_recorded_once_and_only_for_paid_chapters():
     reset(); _paid()
