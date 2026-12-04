@@ -154,6 +154,22 @@ def test_create_order_requires_login_and_rate_limit():
     reset()
 
 
+def test_order_allowlist_restricts_accounts():
+    reset(); cl = TestClient(main.app); oa._rate.clear()
+    os.environ["ORDERS_ALLOW_EMAILS"] = "Owner@Test.com, review@test.com"
+    try:
+        main.app.dependency_overrides[deps.verify_supabase_user] = lambda: {"id": "u-x", "email": "stranger@test.com"}
+        assert cl.post("/orders", json={"product_id": FULL}).status_code == 403            # 허용 목록 밖 → 주문 불가
+        assert row("SELECT count(*) AS n FROM orders")["n"] == 0
+        main.app.dependency_overrides[deps.verify_supabase_user] = lambda: {"id": "u-o", "email": "owner@test.com"}
+        assert cl.post("/orders", json={"product_id": FULL}).status_code == 200            # 대소문자 무시, 목록 안 → 가능
+    finally:
+        os.environ.pop("ORDERS_ALLOW_EMAILS", None)
+    main.app.dependency_overrides[deps.verify_supabase_user] = lambda: {"id": "u-x", "email": "stranger@test.com"}
+    assert cl.post("/orders", json={"product_id": FULL}).status_code == 200                # 환경변수가 비면 제한 없음(정식 오픈)
+    oa._rate.clear(); reset()
+
+
 # ── 결제 승인(confirm) ──────────────────────────────────────────────────────
 def test_confirm_amount_mismatch_rejected_without_calling_toss():
     reset(); t = FakeToss(); install(t)

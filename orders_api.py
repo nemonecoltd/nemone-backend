@@ -425,8 +425,19 @@ class OrderIn(BaseModel):
     product_id: str
 
 
+def order_allowed(email: str) -> bool:
+    """주문 허용 계정 제한(ORDERS_ALLOW_EMAILS, 쉼표 구분). 비어 있으면 제한 없음(정식 오픈).
+    테스트 키로 운영을 열어 둘 때 쓴다 — 테스트 결제는 돈이 청구되지 않는데 승인되면 권한이 부여되므로, 아무나 주문하면 전권을 공짜로 얻는다."""
+    raw = os.getenv("ORDERS_ALLOW_EMAILS", "").strip()
+    if not raw:
+        return True
+    return (email or "").strip().lower() in {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
 @router.post("/orders")
 def post_order(payload: OrderIn, viewer: dict = Depends(verify_supabase_user)):
+    if not order_allowed(viewer.get("email", "")):
+        raise HTTPException(403, "결제 준비 중입니다")
     if not _rate_ok(viewer["id"]):
         raise HTTPException(429, "요청이 너무 많습니다. 잠시 뒤 다시 시도해 주세요")
     return create_order(eng(), viewer["id"], payload.product_id)
